@@ -59,6 +59,9 @@ export class PullnoteClient {
   private baseUrl: string;
   private _cacheDoc?: any;
   private _cacheCorePath?: string;
+  private _cacheKey?: string;
+  private _pending?: Promise<any>;
+  private _pendingKey?: string;
 
   constructor(
     credentials: string | MlauthCredentials,
@@ -90,20 +93,40 @@ export class PullnoteClient {
     const [rawCorePath, blockId = ""] = path.split('#');
     const corePath = rawCorePath || "/";
 
-    if (this._cacheDoc && this._cacheCorePath === corePath) {
+    // md and html are different documents, so the format is part of the cache key
+    const cacheKey = corePath + '|' + ((format && format != 'md') ? format : 'md');
+
+    if (this._cacheDoc && this._cacheKey === cacheKey) {
       return this._extractBlockFromDoc(this._cacheDoc, blockId);
     }
 
-    this._clearCache();
-
-    let requestPath = corePath;
-    if (format && format != 'md') {
-      requestPath = (requestPath.includes('?')) ? requestPath + '&format=' + format : requestPath + '?format=' + format;
+    // Share a request already in flight, so getTitle/getMd/getData/getHead called
+    // together make one request rather than one each
+    if (!this._pending || this._pendingKey !== cacheKey) {
+      let requestPath = corePath;
+      if (format && format != 'md') {
+        requestPath = (requestPath.includes('?')) ? requestPath + '&format=' + format : requestPath + '?format=' + format;
+      }
+      const pending = this._request('GET', requestPath);
+      this._pending = pending;
+      this._pendingKey = cacheKey;
+      pending.then((doc) => {
+        // Keep the result only if no write or other fetch has replaced this request since
+        if (this._pending !== pending) return;
+        this._pending = undefined;
+        this._pendingKey = undefined;
+        this._cacheDoc = doc;
+        this._cacheCorePath = corePath;
+        this._cacheKey = cacheKey;
+      }, () => {
+        if (this._pending === pending) {
+          this._pending = undefined;
+          this._pendingKey = undefined;
+        }
+      });
     }
 
-    const doc = await this._request('GET', requestPath);
-    this._cacheDoc = doc;
-    this._cacheCorePath = corePath;
+    const doc = await this._pending;
     return this._extractBlockFromDoc(doc, blockId);
   }
 
@@ -296,14 +319,20 @@ export class PullnoteClient {
 
   // Get the parent of a note e.g. /blog/cats/tabby -> /blog/cats/
   async getParent(path: string) {
-    let list = await this.list(path);
+    let list = await this._listParents(path);
     return list?.parent ?? null;
   }
 
   // Get the breadcrumbs of a note e.g. /blog/cats/tabby -> [ {path: "/blog", title: "Blog"}, {path: "/blog/cats", title: "Cats"} ]
   async getBreadcrumbs(path: string) {
-    let list = await this.list(path);
+    let list = await this._listParents(path);
     return list?.parents ?? [];
+  }
+
+  // Parents only, without the siblings and children that list() also fetches.
+  // Servers without only=parents ignore it and return the full list, which has parents too.
+  private async _listParents(path: string) {
+    return await this._request('GET', path, {list: 1, only: 'parents'});
   }
 
   // Synonym for getBreadcrumbs
@@ -602,6 +631,10 @@ export class PullnoteClient {
   private _clearCache() {
     this._cacheDoc = undefined;
     this._cacheCorePath = undefined;
+    this._cacheKey = undefined;
+    // Drop any fetch in flight too, so it can't cache a note from before a write
+    this._pending = undefined;
+    this._pendingKey = undefined;
   }
 
   private _extractBlockFromDoc(doc: any, blockId: string) {
